@@ -4,16 +4,15 @@ from datetime import datetime
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, Query, Request
+from peewee import JOIN, fn
 
 from kohakuhub.config import cfg
 from kohakuhub.constants import DATETIME_FORMAT_ISO
-from kohakuhub.db import Repository, User, UserOrganization
+from kohakuhub.db import Commit, Repository, User, UserOrganization
 from kohakuhub.db_operations import (
-    get_file,
     get_organization,
     get_repository,
     get_user_by_username,
-    should_use_lfs,
 )
 from kohakuhub.logger import get_logger
 from kohakuhub.auth.dependencies import get_optional_user
@@ -31,6 +30,7 @@ from kohakuhub.api.quota.util import get_repo_storage_info
 from kohakuhub.utils.datetime_utils import safe_strftime
 from kohakuhub.api.repo.utils.hf import (
     HFErrorCode,
+    collect_hf_siblings,
     format_hf_datetime,
     hf_error_response,
     hf_repo_not_found,
@@ -40,6 +40,127 @@ logger = get_logger("REPO")
 router = APIRouter()
 
 RepoType = Literal["model", "dataset", "space"]
+
+
+def _latest_main_commits(repo_ids: list[int]) -> dict[int, tuple[str, datetime]]:
+    """Resolve the latest main-branch commit for each repo via the local DB.
+
+    Returns ``{repo_id: (commit_id, created_at)}`` for repos that have at least
+    one ``branch == "main"`` row in the ``Commit`` table. Repos that don't
+    appear in the ``Commit`` table are simply absent from the result — list
+    callers fall back to LakeFS for those (e.g. freshly created repos with no
+    HF-API commits, repos populated only via ``git push`` or ``repo rename``,
+    which currently bypass ``create_commit``).
+
+    Replaces what used to be two LakeFS REST round-trips per row
+    (``get_branch`` + ``get_commit``) with a single SQL aggregate. See issue
+    #62 for the perf analysis.
+    """
+    if not repo_ids:
+        return {}
+
+    # Two-pass to stay portable across SQLite (test fixture) and PostgreSQL
+    # (prod): first compute MAX(created_at) per repo, then look up the matching
+    # row. PostgreSQL's DISTINCT ON would be tighter but isn't available on
+    # SQLite. The (repository, branch) composite index already exists; the
+    # MAX(created_at) sort is the part that benefits from the index proposed
+    # in issue #68 — measurable but not blocking.
+    latest_subq = (
+        Commit.select(
+            Commit.repository.alias("rid"),
+            fn.MAX(Commit.created_at).alias("max_at"),
+        )
+        .where((Commit.repository.in_(repo_ids)) & (Commit.branch == "main"))
+        .group_by(Commit.repository)
+        .alias("latest")
+    )
+
+    rows = (
+        Commit.select(Commit.repository, Commit.commit_id, Commit.created_at)
+        .join(
+            latest_subq,
+            on=(
+                (Commit.repository == latest_subq.c.rid)
+                & (Commit.created_at == latest_subq.c.max_at)
+            ),
+        )
+        .where(Commit.branch == "main")
+    )
+
+    out: dict[int, tuple[str, datetime]] = {}
+    for r in rows:
+        # ``created_at`` ties (sub-microsecond commits) collapse to the first
+        # row encountered — fine, they share a timestamp by definition.
+        out.setdefault(r.repository_id, (r.commit_id, r.created_at))
+    return out
+
+
+async def _resolve_main_head_via_lakefs(
+    client, lakefs_repo: str
+) -> tuple[str | None, str | None]:
+    """LakeFS-side fallback for repos missing from the DB ``Commit`` table.
+
+    Returns ``(sha, last_modified_iso)`` or ``(None, None)`` on any error.
+    Kept as a small helper so the list callsites can stay readable.
+    """
+    try:
+        branch = await client.get_branch(repository=lakefs_repo, branch="main")
+    except Exception as e:
+        logger.debug(f"get_branch fallback failed for {lakefs_repo}: {e}")
+        return None, None
+
+    sha = branch.get("commit_id")
+    if not sha:
+        return None, None
+
+    try:
+        commit_info = await client.get_commit(
+            repository=lakefs_repo, commit_id=sha
+        )
+    except Exception as e:
+        logger.debug(f"get_commit fallback failed for {lakefs_repo}: {e}")
+        return sha, None
+
+    last_modified: str | None = None
+    if commit_info and commit_info.get("creation_date"):
+        last_modified = datetime.fromtimestamp(
+            commit_info["creation_date"]
+        ).strftime(DATETIME_FORMAT_ISO)
+    return sha, last_modified
+
+
+def _apply_repo_sorting(q, repo_type: str, sort: str):
+    """Apply repository sorting while preserving existing API semantics."""
+    if sort == "likes":
+        return q.order_by(Repository.likes_count.desc())
+
+    if sort == "downloads":
+        return q.order_by(Repository.downloads.desc())
+
+    if sort == "updated":
+        latest_commit_subq = (
+            Commit.select(
+                Commit.repository.alias("repository_id"),
+                fn.MAX(Commit.created_at).alias("last_commit_at"),
+            )
+            .where((Commit.repo_type == repo_type) & (Commit.branch == "main"))
+            .group_by(Commit.repository)
+            .alias("latest_commit_subq")
+        )
+
+        return q.join(
+            latest_commit_subq,
+            JOIN.LEFT_OUTER,
+            on=(Repository.id == latest_commit_subq.c.repository_id),
+        ).order_by(
+            fn.COALESCE(
+                latest_commit_subq.c.last_commit_at,
+                Repository.created_at,
+            ).desc(),
+            Repository.created_at.desc(),
+        )
+
+    return q.order_by(Repository.created_at.desc())
 
 
 @router.get("/models/{namespace}/{repo_name}")
@@ -97,7 +218,10 @@ async def get_repo_info(
     if not repo_row:
         return hf_repo_not_found(repo_id, repo_type)
 
-    # Check read permission for private repos
+    # Hugging Face Hub hides private repos from unauthorized users.
+    # ``check_repo_read_permission`` raises ``RepoReadDeniedError`` for
+    # both anonymous-on-private and authed-no-access; the global handler
+    # in ``main.py`` converts that to ``hf_repo_not_found(...)``.
     check_repo_read_permission(repo_row, user)
 
     # Get LakeFS info for default branch
@@ -126,78 +250,8 @@ async def get_repo_info(
             except Exception as ex:
                 logger.debug(f"Could not get commit info: {str(ex)}")
 
-        # Get all files in the repository for siblings field
-        # This is needed for transformers/diffusers with trust_remote_code
         try:
-            all_results = []
-            after = ""
-            has_more = True
-
-            # Fetch all files recursively from root
-            while has_more:
-                result = await client.list_objects(
-                    repository=lakefs_repo,
-                    ref="main",
-                    prefix="",
-                    delimiter="",  # No delimiter = recursive
-                    amount=1000,
-                    after=after,
-                )
-
-                all_results.extend(result["results"])
-
-                # Check pagination
-                if result.get("pagination") and result["pagination"].get("has_more"):
-                    after = result["pagination"]["next_offset"]
-                    has_more = True
-                else:
-                    has_more = False
-
-            # Filter only file objects
-            file_objects = [obj for obj in all_results if obj["path_type"] == "object"]
-
-            # Fetch all file records in parallel for LFS files (using repo-specific settings)
-            lfs_files = [
-                obj
-                for obj in file_objects
-                if should_use_lfs(repo_row, obj["path"], obj.get("size_bytes", 0))
-            ]
-
-            file_records = {}
-            if lfs_files:
-                # Fetch all file records sequentially (sync DB operations)
-                for obj in lfs_files:
-                    try:
-                        record = get_file(repo_row, obj["path"])
-                        if record:
-                            file_records[obj["path"]] = record
-                    except Exception:
-                        # Skip files that fail to fetch
-                        pass
-
-            # Convert to siblings format
-            for obj in file_objects:
-                sibling = {
-                    "rfilename": obj["path"],
-                    "size": obj.get("size_bytes", 0),
-                }
-
-                # Add LFS info if applicable (using repo-specific settings)
-                if should_use_lfs(repo_row, obj["path"], obj.get("size_bytes", 0)):
-                    file_record = file_records.get(obj["path"])
-                    checksum = (
-                        file_record.sha256
-                        if file_record and file_record.sha256
-                        else obj.get("checksum", "")
-                    )
-                    sibling["lfs"] = {
-                        "sha256": checksum,
-                        "size": obj["size_bytes"],
-                        "pointerSize": 134,
-                    }
-
-                siblings.append(sibling)
-
+            siblings = await collect_hf_siblings(repo_row, repo_type, repo_id, "main")
         except Exception as ex:
             logger.exception(
                 f"Could not fetch siblings for {lakefs_repo}: {str(ex)}", ex
@@ -235,7 +289,7 @@ async def get_repo_info(
         "id": repo_id,
         "modelId": repo_id if repo_type == "model" else None,
         "author": repo_row.namespace,
-        "sha": commit_id[:40],
+        "sha": commit_id[:40] if commit_id else None,
         "lastModified": last_modified,
         "createdAt": created_at,
         "private": repo_row.private,
@@ -338,40 +392,24 @@ async def _list_repos_internal(
 
         rows = get_trending_repositories(rt, limit=limit, days=7)
     else:
-        # Standard sorting
-        if sort == "likes":
-            q = q.order_by(Repository.likes_count.desc())
-        elif sort == "downloads":
-            q = q.order_by(Repository.downloads.desc())
-        else:  # recent (default)
-            q = q.order_by(Repository.created_at.desc())
+        rows = list(_apply_repo_sorting(q, rt, sort).limit(limit))
 
-        rows = list(q.limit(limit))
-
-    # Format response with lastModified from LakeFS
+    # Resolve sha + lastModified in one SQL aggregate. Falls back to LakeFS
+    # only for repos missing from the Commit table — see issue #62.
+    heads = _latest_main_commits([r.id for r in rows])
     client = get_lakefs_client()
     result = []
 
     for r in rows:
-        last_modified = None
-        sha = None
-
-        # Try to get lastModified from LakeFS main branch
-        try:
+        head = heads.get(r.id)
+        if head is not None:
+            sha, last_at = head
+            last_modified = safe_strftime(last_at, DATETIME_FORMAT_ISO)
+        else:
             lakefs_repo = lakefs_repo_name(rt, r.full_id)
-            branch = await client.get_branch(repository=lakefs_repo, branch="main")
-            sha = branch["commit_id"]
-
-            if sha:
-                commit_info = await client.get_commit(
-                    repository=lakefs_repo, commit_id=sha
-                )
-                if commit_info and commit_info.get("creation_date"):
-                    last_modified = datetime.fromtimestamp(
-                        commit_info["creation_date"]
-                    ).strftime(DATETIME_FORMAT_ISO)
-        except Exception as e:
-            logger.debug(f"Could not get lastModified for {r.full_id}: {str(e)}")
+            sha, last_modified = await _resolve_main_head_via_lakefs(
+                client, lakefs_repo
+            )
 
         result.append(
             {
@@ -416,7 +454,7 @@ async def list_repos(
     limit: int = Query(
         50, ge=1, le=100000
     ),  # Very high limit to support "get all repos"
-    sort: str = Query("recent", regex="^(recent|likes|downloads|trending)$"),
+    sort: str = Query("recent", pattern="^(recent|updated|likes|downloads|trending)$"),
     fallback: bool = Query(True, description="Enable fallback to external sources"),
     request: Request = None,
     user: User | None = Depends(get_optional_user),
@@ -426,7 +464,7 @@ async def list_repos(
     Args:
         author: Filter by author/namespace
         limit: Maximum number of results
-        sort: Sort order (recent, likes, downloads, trending) - default: recent
+        sort: Sort order (recent, updated, likes, downloads, trending) - default: recent
         fallback: Enable fallback to external sources (default: True)
         request: FastAPI request object
         user: Current authenticated user (optional)
@@ -465,7 +503,7 @@ async def list_user_repos(
     limit: int = Query(
         100, ge=1, le=100000
     ),  # Very high limit to support "get all repos"
-    sort: str = Query("recent", regex="^(recent|likes|downloads)$"),
+    sort: str = Query("recent", pattern="^(recent|likes|downloads)$"),
     fallback: bool = True,
     user: User | None = Depends(get_optional_user),
 ):
@@ -519,29 +557,21 @@ async def list_user_repos(
         rows = list(q.limit(limit))
 
         key = repo_type + "s"
-        repos_list = []
+        # Same SQL-first / LakeFS-fallback shape as _list_repos_internal.
+        heads = _latest_main_commits([r.id for r in rows])
         client = get_lakefs_client()
+        repos_list = []
 
         for r in rows:
-            last_modified = None
-            sha = None
-
-            # Try to get lastModified from LakeFS
-            try:
+            head = heads.get(r.id)
+            if head is not None:
+                sha, last_at = head
+                last_modified = safe_strftime(last_at, DATETIME_FORMAT_ISO)
+            else:
                 lakefs_repo = lakefs_repo_name(repo_type, r.full_id)
-                branch = await client.get_branch(repository=lakefs_repo, branch="main")
-                sha = branch["commit_id"]
-
-                if sha:
-                    commit_info = await client.get_commit(
-                        repository=lakefs_repo, commit_id=sha
-                    )
-                    if commit_info and commit_info.get("creation_date"):
-                        last_modified = datetime.fromtimestamp(
-                            commit_info["creation_date"]
-                        ).strftime(DATETIME_FORMAT_ISO)
-            except Exception as e:
-                logger.debug(f"Could not get lastModified for {r.full_id}: {str(e)}")
+                sha, last_modified = await _resolve_main_head_via_lakefs(
+                    client, lakefs_repo
+                )
 
             repos_list.append(
                 {

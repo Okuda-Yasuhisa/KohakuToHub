@@ -5,7 +5,9 @@ All parsers accept URLs (including S3 presigned URLs) and stream data efficientl
 """
 
 import asyncio
+import base64
 import tarfile
+from datetime import date, datetime, time
 from typing import Any, Optional
 
 import duckdb
@@ -19,15 +21,18 @@ from kohakuhub.datasetviewer.url_resolver import resolve_duckdb_url
 logger = get_logger("Parser")
 
 
-async def resolve_url_redirects(url: str, auth_headers: dict[str, str] = None) -> str:
+async def resolve_url_redirects(
+    url: str,
+    auth_headers: dict[str, str] | None = None,
+) -> str:
     """
-    Resolve URL redirects by following 302 responses with authentication.
+    Resolve authenticated /resolve URLs to their redirect target.
 
     For /resolve URLs that return 302, we need to follow the redirect
     and use the final S3 presigned URL for fsspec/DuckDB.
 
-    Uses HEAD with manual redirect handling to get Location header
-    without downloading file content.
+    Uses GET with manual redirect handling to get the Location header without
+    forwarding credentials to the redirected external URL.
 
     Args:
         url: Original URL (e.g., /datasets/.../resolve/main/file.csv or http://localhost:5173/datasets/...)
@@ -55,14 +60,21 @@ async def resolve_url_redirects(url: str, auth_headers: dict[str, str] = None) -
 
     # This is a resolve path - make authenticated request to backend
     try:
-        # Build full backend URL using our base_url
-        backend_url = f"{cfg.app.base_url.rstrip('/')}{path}"
+        # Use an internal backend URL when one is configured for local reverse-proxy setups.
+        internal_base_url = (cfg.app.internal_base_url or cfg.app.base_url).rstrip("/")
+        backend_url = f"{internal_base_url}{path}"
 
         async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
             # Send GET request with auth headers to get redirect
             # Use stream() to only read headers, not content
-            headers = auth_headers or {}
+            headers = auth_headers.copy() if auth_headers else {}
             async with client.stream("GET", backend_url, headers=headers) as response:
+                if response.status_code in (401, 403):
+                    raise PermissionError(
+                        f"Unauthorized access to {url}. "
+                        "Check that auth_headers contains valid credentials."
+                    )
+
                 # Check for any 3xx redirect with Location header
                 if 300 <= response.status_code < 400:
                     location = response.headers.get("Location")
@@ -72,11 +84,17 @@ async def resolve_url_redirects(url: str, auth_headers: dict[str, str] = None) -
                         )
                         return location
 
+                if response.status_code == 200:
+                    return url
+
                 # For other status codes, log warning and return original
                 logger.warning(
                     f"Expected redirect for {path}, got {response.status_code}"
                 )
                 return url
+
+    except PermissionError:
+        raise
 
     except Exception as e:
         # If request fails, fall back to original URL
@@ -88,6 +106,31 @@ class ParserError(Exception):
     """Base exception for parser errors."""
 
     pass
+
+
+def make_json_safe(value: Any) -> Any:
+    """Convert parser output values into JSON-safe primitives."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+
+    if isinstance(value, bytes):
+        return {
+            "__type__": "bytes",
+            "encoding": "base64",
+            "size": len(value),
+            "data": base64.b64encode(value).decode("ascii"),
+        }
+
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
+
+    if isinstance(value, (list, tuple)):
+        return [make_json_safe(item) for item in value]
+
+    if isinstance(value, dict):
+        return {str(key): make_json_safe(item) for key, item in value.items()}
+
+    return str(value)
 
 
 class CSVParser:
@@ -125,7 +168,7 @@ class CSVParser:
 
         return {
             "columns": columns,
-            "rows": [list(row) for row in result],
+            "rows": [[make_json_safe(value) for value in row] for row in result],
             "total_rows": total_rows,
             "truncated": len(result) >= max_rows,
             "file_size": None,
@@ -188,7 +231,7 @@ class JSONLParser:
 
         return {
             "columns": columns,
-            "rows": [list(row) for row in result],
+            "rows": [[make_json_safe(value) for value in row] for row in result],
             "total_rows": total_rows,
             "truncated": len(result) >= max_rows,
             "file_size": None,
@@ -245,7 +288,7 @@ class JSONParser:
 
         return {
             "columns": columns,
-            "rows": [list(row) for row in result],
+            "rows": [[make_json_safe(value) for value in row] for row in result],
             "total_rows": total_rows,
             "truncated": len(result) >= max_rows,
             "file_size": None,
@@ -306,7 +349,7 @@ class ParquetParser:
 
         return {
             "columns": columns,
-            "rows": [list(row) for row in result],
+            "rows": [[make_json_safe(value) for value in row] for row in result],
             "total_rows": total_rows,
             "truncated": len(result) >= max_rows or total_rows > max_rows,
             "file_size": None,

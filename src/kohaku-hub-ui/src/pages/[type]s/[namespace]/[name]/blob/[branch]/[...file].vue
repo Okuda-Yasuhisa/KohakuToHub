@@ -3,15 +3,37 @@
   <div class="container-main">
     <!-- Breadcrumb -->
     <el-breadcrumb separator="/" class="mb-6 text-gray-700 dark:text-gray-300">
-      <el-breadcrumb-item :to="{ path: '/' }">Home</el-breadcrumb-item>
-      <el-breadcrumb-item :to="{ path: `/${repoType}s` }">
-        {{ repoTypeLabel }}
+      <el-breadcrumb-item>
+        <RouterLink
+          to="/"
+          class="text-blue-600 dark:text-blue-400 hover:underline"
+        >
+          Home
+        </RouterLink>
       </el-breadcrumb-item>
-      <el-breadcrumb-item :to="{ path: `/${namespace}` }">
-        {{ namespace }}
+      <el-breadcrumb-item>
+        <RouterLink
+          :to="`/${repoType}s`"
+          class="text-blue-600 dark:text-blue-400 hover:underline"
+        >
+          {{ repoTypeLabel }}
+        </RouterLink>
       </el-breadcrumb-item>
-      <el-breadcrumb-item :to="{ path: `/${repoType}s/${namespace}/${name}` }">
-        {{ name }}
+      <el-breadcrumb-item>
+        <RouterLink
+          :to="`/${namespace}`"
+          class="text-blue-600 dark:text-blue-400 hover:underline"
+        >
+          {{ namespace }}
+        </RouterLink>
+      </el-breadcrumb-item>
+      <el-breadcrumb-item>
+        <RouterLink
+          :to="`/${repoType}s/${namespace}/${name}`"
+          class="text-blue-600 dark:text-blue-400 hover:underline"
+        >
+          {{ name }}
+        </RouterLink>
       </el-breadcrumb-item>
       <el-breadcrumb-item>{{ fileName }}</el-breadcrumb-item>
     </el-breadcrumb>
@@ -22,12 +44,27 @@
       </el-icon>
     </div>
 
-    <div v-else-if="error" class="text-center py-20">
-      <div class="i-carbon-warning text-6xl text-red-500 mb-4" />
-      <h2 class="text-2xl font-bold mb-2">File Not Found</h2>
-      <p class="text-gray-600 dark:text-gray-400 mb-4">{{ error }}</p>
-      <el-button @click="$router.back()">Go Back</el-button>
-    </div>
+    <ErrorState
+      v-else-if="errorClassification"
+      :classification="errorClassification"
+      mode="full-page"
+      :retry="loadFile"
+    >
+      <template #actions>
+        <div class="flex items-center gap-2 mt-4">
+          <el-button type="primary" plain @click="loadFile">Retry</el-button>
+          <el-button
+            v-if="errorClassification.kind === 'gated'"
+            type="primary"
+            @click="$router.push('/settings')"
+          >
+            <div class="i-carbon-settings inline-block mr-1" />
+            Open account settings
+          </el-button>
+          <el-button v-else @click="$router.back()">Go Back</el-button>
+        </div>
+      </template>
+    </ErrorState>
 
     <div v-else>
       <!-- File Header -->
@@ -112,15 +149,13 @@
                 v-for="(segment, idx) in pathSegments"
                 :key="idx"
               >
-                <a
+                <RouterLink
                   v-if="idx < pathSegments.length - 1"
-                  @click="
-                    navigateToFolder(pathSegments.slice(0, idx + 1).join('/'))
-                  "
-                  class="cursor-pointer text-blue-600 dark:text-blue-400 hover:underline"
+                  :to="getFolderPath(pathSegments.slice(0, idx + 1).join('/'))"
+                  class="text-blue-600 dark:text-blue-400 hover:underline"
                 >
                   {{ segment }}
-                </a>
+                </RouterLink>
                 <span v-else class="text-gray-700 dark:text-gray-300">{{
                   segment
                 }}</span>
@@ -132,8 +167,22 @@
 
       <!-- File Content -->
       <div class="card">
+        <!-- Indexed-tar inline browser. Shown when the file is a
+             `.tar` whose parent folder also carries a sibling
+             `<basename>.json` (the hfutils.index sidecar). The
+             panel renders the same listing UX, hash banner, and
+             member preview surface as the file-list icon shortcut
+             — only difference is it lives in the page body
+             instead of a modal. -->
+        <TarBrowserPanel
+          v-if="isIndexedTar"
+          :tar-url="fileUrl"
+          :index-url="indexedTarSidecarUrl"
+          :filename="fileName"
+          :tar-tree-entry="indexedTarTreeEntry"
+        />
         <!-- Image Preview -->
-        <div v-if="isImage" class="text-center">
+        <div v-else-if="isImage" class="text-center">
           <img
             :src="fileUrl"
             :alt="fileName"
@@ -254,7 +303,17 @@
 <script setup>
 import MarkdownViewer from "@/components/common/MarkdownViewer.vue";
 import CodeViewer from "@/components/common/CodeViewer.vue";
+import ErrorState from "@/components/common/ErrorState.vue";
+import TarBrowserPanel from "@/components/repo/preview/TarBrowserPanel.vue";
+import { hasIndexSibling, tarSidecarPath } from "@/utils/indexed-tar";
 import { copyToClipboard } from "@/utils/clipboard";
+import { normalizeCatchAllParam } from "@/utils/repo-paths";
+import {
+  classifyError,
+  classifyResponse,
+  downloadToastFor,
+  probeUrlAndClassify,
+} from "@/utils/http-errors";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { useAuthStore } from "@/stores/auth";
 import { repoAPI } from "@/utils/api";
@@ -265,28 +324,45 @@ const authStore = useAuthStore();
 
 // Route params
 const repoType = computed(() => {
-  const path = route.path;
-  if (path.includes("/models/")) return "model";
-  if (path.includes("/datasets/")) return "dataset";
-  if (path.includes("/spaces/")) return "space";
+  // Check the first path segment only — `path.includes("/models/")`
+  // used to also match against in-repo paths like
+  // `archives/models/bundle.tar`, which made a dataset .tar render
+  // under `/api/models/...` and 404-out (the indexed-tar inline
+  // panel got stuck on the binary fallback as a result).
+  const seg = (route.path || "").split("/")[1];
+  if (seg === "models") return "model";
+  if (seg === "datasets") return "dataset";
+  if (seg === "spaces") return "space";
   return "model";
 });
 const namespace = computed(() => route.params.namespace);
 const name = computed(() => route.params.name);
 const branch = computed(() => route.params.branch || "main");
-const filePath = computed(() => route.params.file || "");
+const filePath = computed(() => normalizeCatchAllParam(route.params.file));
 
 // Constants
 const maxPreviewSize = 100 * 1000; // 100KB
 
 // State
 const loading = ref(true);
-const error = ref(null);
+// Classification payload from utils/http-errors.js shared across the
+// SPA. Replaces the pre-#28 "error string → generic 404 page" path
+// so a gated upstream no longer surfaces as "File Not Found".
+const errorClassification = ref(null);
 const fileContent = ref("");
 const fileSize = ref(0);
 const fileHeaders = ref({});
 const markdownView = ref("preview");
 const deleting = ref(false);
+// Indexed-tar inline view: when the current file is a `.tar` whose
+// parent folder also contains a sibling `<basename>.json` (the
+// hfutils.index sidecar), the page renders <TarBrowserPanel>
+// directly in the body — same listing UX as the file-list icon
+// shortcut. The metadata for the tar entry itself is kept around
+// so the panel's hash banner can compare its sha256 against the
+// sidecar.
+const indexedTarTreeEntry = ref(null);
+const isIndexedTar = ref(false);
 
 // Computed
 const repoTypeLabel = computed(() => {
@@ -310,6 +386,14 @@ const pathSegments = computed(() => {
 
 const fileUrl = computed(() => {
   return `/${repoType.value}s/${namespace.value}/${name.value}/resolve/${branch.value}/${filePath.value}`;
+});
+
+const indexedTarSidecarUrl = computed(() => {
+  if (!isIndexedTar.value) return "";
+  const dot = filePath.value.lastIndexOf(".");
+  if (dot < 0) return "";
+  const base = filePath.value.slice(0, dot);
+  return `/${repoType.value}s/${namespace.value}/${name.value}/resolve/${branch.value}/${base}.json`;
 });
 
 const languageLabel = computed(() => {
@@ -483,7 +567,11 @@ function getFileIcon(filename) {
   if (isVideo.value) return "i-carbon-video text-red-500";
   if (isAudio.value) return "i-carbon-music text-green-500";
   if (isPDF.value) return "i-carbon-document-pdf text-red-600";
-  if (isMarkdown.value) return "i-carbon-logo-markdown text-blue-500";
+  // Markdown shares the generic document fallback — no dedicated
+  // icon. The earlier name did not ship in Carbon (UnoCSS skipped
+  // it silently), and the user asked for visual parity with plain
+  // text files inside the tar listing, so we keep it uniform here
+  // too.
   if (["js", "ts", "jsx", "tsx"].includes(ext))
     return "i-carbon-code text-yellow-500";
   if (["py"].includes(ext)) return "i-carbon-code text-blue-600";
@@ -504,9 +592,30 @@ function formatSize(bytes) {
   return (bytes / (1000 * 1000 * 1000)).toFixed(1) + " GB";
 }
 
+// Thin retry-style wrapper the template's ErrorState binds to.
+// Kept as a dedicated export so the Retry button's click handler and
+// the initial onMounted call share the same name.
+async function loadFile() {
+  await loadFileInfo();
+}
+
 async function loadFileInfo() {
   loading.value = true;
-  error.value = null;
+  errorClassification.value = null;
+  isIndexedTar.value = false;
+  indexedTarTreeEntry.value = null;
+
+  // Indexed-tar detection runs in parallel with the file body load —
+  // if the current file is a `.tar` and the parent folder also
+  // contains a `<basename>.json` sibling, we render the inline tar
+  // browser instead of the binary fallback. The detection is best
+  // effort: a failure here should not break the standard preview
+  // path, so all errors are swallowed silently.
+  if (fileName.value.toLowerCase().endsWith(".tar")) {
+    detectIndexedTar().catch((err) => {
+      console.warn("indexed-tar sibling detection failed", err);
+    });
+  }
 
   try {
     // Note: Presigned URLs are signed for GET method only
@@ -518,9 +627,11 @@ async function loadFileInfo() {
     if (canPreviewText.value || isMarkdown.value) {
       let retries = 0;
       const maxRetries = 10;
+      let lastResponse = null;
 
       while (retries < maxRetries) {
         const response = await fetch(fileUrl.value);
+        lastResponse = response;
 
         if (response.ok) {
           fileSize.value = parseInt(
@@ -528,21 +639,41 @@ async function loadFileInfo() {
           );
           fileHeaders.value = Object.fromEntries(response.headers.entries());
           fileContent.value = await response.text();
-          break;
+          return;
         }
 
-        // If 404, might be commit still processing - retry
-        if (response.status === 404 && retries < maxRetries - 1) {
+        // If 404 and no specific HF error code, commit might still be
+        // processing — retry a few times before surfacing. A 404 with
+        // an EntryNotFound / RepoNotFound code is already a terminal
+        // answer from the backend, so short-circuit out of the retry
+        // loop to avoid wasting the user's time.
+        const specificErrorCode =
+          response.headers.get("x-error-code") ||
+          response.headers.get("X-Error-Code");
+        if (
+          response.status === 404 &&
+          !specificErrorCode &&
+          retries < maxRetries - 1
+        ) {
           console.log(
             `File not ready yet (attempt ${retries + 1}/${maxRetries}), retrying...`,
           );
-          await new Promise((resolve) => setTimeout(resolve, 500)); // Wait 500ms
+          await new Promise((resolve) => setTimeout(resolve, 500));
           retries++;
           continue;
         }
 
-        // Other errors or max retries reached
-        throw new Error("File not found");
+        // Terminal non-2xx: surface the classified error instead of a
+        // bare "File not found" string.
+        errorClassification.value = await classifyResponse(response);
+        return;
+      }
+
+      // Exhausted retries without ever getting a 2xx — still classify
+      // the last response so the user sees why (almost certainly 404
+      // without an error code at this point).
+      if (lastResponse) {
+        errorClassification.value = await classifyResponse(lastResponse);
       }
     } else {
       // For media/binary files, we don't need size upfront
@@ -552,15 +683,79 @@ async function loadFileInfo() {
       fileHeaders.value = {};
     }
   } catch (err) {
-    error.value = err.message || "Failed to load file";
+    // Transport-level failure (CORS, network, abort). Classification
+    // downgrades to `cors` / `generic` with a usable hint.
+    errorClassification.value = classifyError(err);
     console.error("Failed to load file:", err);
   } finally {
     loading.value = false;
   }
 }
 
-function downloadFile() {
-  window.open(fileUrl.value, "_blank");
+async function detectIndexedTar() {
+  // Fetch the parent folder listing to look for a sibling .json with
+  // the same basename. The tree API already returns the full file
+  // record (oid + size + lfs) so we keep the entry around to feed
+  // the panel's hash banner — same data source as RepoViewer.
+  const parts = filePath.value.split("/").filter(Boolean);
+  const parentPath = parts.length > 1 ? "/" + parts.slice(0, -1).join("/") : "";
+  const response = await repoAPI.listTree(
+    repoType.value,
+    namespace.value,
+    name.value,
+    branch.value,
+    parentPath,
+    {},
+  );
+  const entries = response.data || [];
+  // Loaded-listing fast path mirrors the RepoViewer behaviour. The
+  // listing returns up to TREE_PAGE_SIZE (1000) entries — enough to
+  // cover most directories — but a single folder can hold more than
+  // that, in which case the sidecar might sit on a later page.
+  if (hasIndexSibling(filePath.value, entries)) {
+    const tarEntry = entries.find((e) => e.path === filePath.value);
+    if (tarEntry) indexedTarTreeEntry.value = tarEntry;
+    isIndexedTar.value = true;
+    return;
+  }
+  // Fallback: probe the sidecar directly via HEAD /resolve/. Cheap
+  // enough that running it on every blob page open is fine, and
+  // unblocks indexed-tar UX once the parent folder grows past the
+  // single tree-page cap.
+  const sidecar = tarSidecarPath(filePath.value);
+  if (!sidecar) return;
+  const exists = await repoAPI.fileExists(
+    repoType.value,
+    namespace.value,
+    name.value,
+    branch.value,
+    sidecar,
+  );
+  if (!exists) return;
+  const tarEntry = entries.find((e) => e.path === filePath.value);
+  if (tarEntry) indexedTarTreeEntry.value = tarEntry;
+  isIndexedTar.value = true;
+}
+
+async function downloadFile() {
+  // Pre-flight probe via probeUrlAndClassify — issues a Range: 0-0 GET
+  // against the resolve endpoint so we can tell a gated/404/etc.
+  // failure apart from a successful stream. The happy path still
+  // goes through `window.open` so the browser owns the real download
+  // (filename-from-Content-Disposition, progress, cancel). On a
+  // classified failure we surface a toast with kind-specific copy
+  // instead of letting the browser render the aggregated JSON body
+  // as raw text in a new tab.
+  const { ok, classification } = await probeUrlAndClassify(fileUrl.value);
+  if (ok) {
+    window.open(fileUrl.value, "_blank");
+    return;
+  }
+  ElMessage({
+    type: "error",
+    message: downloadToastFor(classification),
+    duration: 6000,
+  });
 }
 
 async function copyFileUrl() {
@@ -582,11 +777,8 @@ async function copyContent() {
   }
 }
 
-function navigateToFolder(folderPath) {
-  // Navigate back to tree viewer with the folder path
-  router.push(
-    `/${repoType.value}s/${namespace.value}/${name.value}/tree/${branch.value}/${folderPath}`,
-  );
+function getFolderPath(folderPath) {
+  return `/${repoType.value}s/${namespace.value}/${name.value}/tree/${branch.value}/${folderPath}`;
 }
 
 function editFile() {

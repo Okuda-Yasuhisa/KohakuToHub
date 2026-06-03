@@ -21,6 +21,7 @@ from kohakuhub.db_operations import (
 )
 from kohakuhub.logger import get_logger
 from kohakuhub.api.fallback import with_user_fallback
+from kohakuhub.api.fallback.cache import get_cache as get_fallback_cache
 from kohakuhub.api.quota.util import calculate_repository_storage, check_quota
 from kohakuhub.api.repo.utils.hf import hf_repo_not_found
 from kohakuhub.auth.dependencies import get_current_user
@@ -296,6 +297,7 @@ class UpdateRepoSettingsPayload(BaseModel):
     """Payload for repository settings update."""
 
     private: Optional[bool] = None
+    visibility: Optional[str] = None
     gated: Optional[str] = None  # "auto", "manual", or False/None
     lfs_threshold_bytes: Optional[int] = None  # NULL = use server default
     lfs_keep_versions: Optional[int] = None  # NULL = use server default
@@ -374,9 +376,26 @@ async def update_repo_settings(
         # Store as JSON string
         update_fields["lfs_suffix_rules"] = json.dumps(payload.lfs_suffix_rules)
 
-    if payload.private is not None:
+    requested_private = payload.private
+    if requested_private is None and payload.visibility is not None:
+        if payload.visibility == "private":
+            requested_private = True
+        elif payload.visibility == "public":
+            requested_private = False
+        else:
+            raise HTTPException(
+                400,
+                detail={
+                    "error": (
+                        "Unsupported repository visibility. "
+                        "Only 'public' and 'private' are supported."
+                    )
+                },
+            )
+
+    if requested_private is not None:
         # Check if visibility is actually changing
-        if repo_row.private != payload.private:
+        if repo_row.private != requested_private:
             # Calculate repository storage
             logger.info(
                 f"Checking quota for visibility change: {repo_id} from "
@@ -395,7 +414,7 @@ async def update_repo_settings(
             allowed, error_msg = check_quota(
                 namespace=namespace,
                 additional_bytes=repo_size,
-                is_private=payload.private,
+                is_private=requested_private,
                 is_org=is_org,
             )
 
@@ -412,11 +431,23 @@ async def update_repo_settings(
                 )
 
         # Update repository visibility
-        update_fields["private"] = payload.private
+        update_fields["private"] = requested_private
 
     # Apply all updates if there are any
     if update_fields:
         update_repository(repo_row, **update_fields)
+
+    # Strict-freshness invalidation (#79): a visibility flip changes
+    # who can see the local repo, which in turn changes whether
+    # ``with_repo_fallback`` falls through to the chain for any given
+    # caller. Defensive eviction of every cached binding for this repo
+    # ensures no anonymous-bucket ghost binding (written while the
+    # repo was public) survives a public→private flip, and no
+    # private-era ghost survives a private→public flip. Other settings
+    # (LFS thresholds, suffix rules, etc.) do not affect binding so
+    # only fire the eviction when ``private`` was the changed field.
+    if "private" in update_fields:
+        get_fallback_cache().invalidate_repo(repo_type, namespace, name)
 
     # Note: gated functionality not yet implemented in database schema
     # Would require adding a 'gated' field to Repository model

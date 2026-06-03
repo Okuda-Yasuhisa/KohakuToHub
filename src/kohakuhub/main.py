@@ -1,9 +1,11 @@
 """Main FastAPI application for Kohaku Hub."""
 
+import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from kohakuhub.api import (
     admin,
@@ -16,6 +18,7 @@ from kohakuhub.api import (
     stats,
     validation,
 )
+from kohakuhub.api.repo.utils.hf import HFErrorCode, hf_repo_not_found
 from kohakuhub.api.invitation import router as invitation
 from kohakuhub.auth import router as auth_router
 from kohakuhub.api.auth import external_tokens
@@ -30,6 +33,7 @@ from kohakuhub.api.files import resolve_file_get, resolve_file_head
 from kohakuhub.api.org import router as org
 from kohakuhub.api.quota import router as quota
 from kohakuhub.auth.dependencies import get_optional_user
+from kohakuhub.auth.permissions import RepoReadDeniedError
 from kohakuhub.utils.s3 import init_storage
 from kohakuhub.api.git.routers import http as git_http
 from kohakuhub.api.git.routers import lfs, ssh_keys
@@ -38,6 +42,7 @@ from kohakuhub.api.repo.routers import info as repo_info
 from kohakuhub.api.repo.routers import tree as repo_tree
 from kohakuhub.api.xet.routers import cas as xet_cas
 from kohakuhub.api.xet.routers import xet as xet_token
+from kohakuhub.api import not_implemented as not_implemented_router
 
 # Conditional import for Dataset Viewer
 if not cfg.app.disable_dataset_viewer:
@@ -63,7 +68,23 @@ async def lifespan(app: FastAPI):
         logger.warning("=" * 80)
 
     init_storage()
-    yield
+
+    # Initialize L2 cache (Valkey) — silent if disabled or unreachable.
+    # Runs the boot-time flush coordinator so Mode-B namespaces are wiped
+    # whenever Valkey's run_id has changed since the last seen value
+    # (i.e., Valkey was restarted, even if the API was not).
+    from kohakuhub.cache import init_cache, close_cache as _close_cache
+    await init_cache()
+
+    try:
+        yield
+    finally:
+        # Drop the LakeFS REST client's pooled httpx connections so the
+        # worker exits cleanly. Without this the keepalive sockets leak
+        # at shutdown and can hold the process from terminating.
+        from kohakuhub.lakefs_rest_client import close_lakefs_rest_client
+        await close_lakefs_rest_client()
+        await _close_cache()
 
 
 app = FastAPI(
@@ -74,12 +95,86 @@ app = FastAPI(
 )
 
 
+class RequestIdMiddleware(BaseHTTPMiddleware):
+    """Attach an ``X-Request-Id`` header to every response.
+
+    ``huggingface_hub.HfHubHTTPError`` reads this header (falling back to
+    ``X-Amzn-Trace-Id`` / ``X-Amz-Cf-Id``) and embeds the value in the
+    exception's ``request_id`` attribute. Surfacing it on every response —
+    success and failure alike — gives operators a correlation token for
+    debugging across the backend logs and the client traceback.
+
+    If the client already supplied an ``X-Request-Id`` header (e.g. upstream
+    gateway, load test rig), we echo it back rather than overwriting.
+    """
+
+    async def dispatch(self, request: Request, call_next):
+        incoming = request.headers.get("x-request-id")
+        request_id = incoming or uuid.uuid4().hex
+        response = await call_next(request)
+        response.headers.setdefault("X-Request-Id", request_id)
+        return response
+
+
+app.add_middleware(RequestIdMiddleware)
+
+
+@app.exception_handler(RepoReadDeniedError)
+async def _repo_read_denied_handler(request: Request, exc: RepoReadDeniedError):
+    """Convert ``RepoReadDeniedError`` into HF's ``RepoNotFound`` wire shape.
+
+    Centralizing the conversion here gives every endpoint that calls
+    ``check_repo_read_permission`` the same privacy-preserving wire shape
+    for free — info / tree / paths-info / resolve HEAD/GET / commits /
+    likes / stats / xet-lookup all stop emitting raw ``HTTPException(401|403)``
+    bodies and start emitting ``404 + X-Error-Code: RepoNotFound`` with an
+    empty body. ``huggingface_hub.utils._http.hf_raise_for_status`` then
+    raises ``RepositoryNotFoundError`` on the client, which is what
+    downstream libraries (``transformers``, ``datasets``, …) key off for
+    actionable error messages.
+
+    See ``RepoReadDeniedError``'s docstring for the full propagation
+    story. Short version: the inheritance choice (``Exception``, not
+    ``HTTPException``) keeps the fallback decorator's ``except
+    HTTPException`` from translating it into a 4xx, **and** an explicit
+    ``except RepoReadDeniedError: raise`` in
+    ``api/fallback/decorators.py`` keeps the generic ``except
+    Exception`` from collapsing it into a 500. Both are needed; missing
+    either degrades the wire shape silently. The chain probe is
+    intentionally not entered for this case — the strict-consistency
+    "local namespace wins absolutely" rule applies even when the local
+    layer is hiding the repo.
+    """
+    return hf_repo_not_found(exc.repo_id, exc.repo_type)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    # Needed for the pure-client preview path (safetensors/parquet): the SPA
+    # issues cross-origin Range reads against /resolve/ and follows the 302 to
+    # MinIO. Without explicit expose_headers, browsers strip everything beyond
+    # the "CORS-safelisted" set, hiding Content-Range / X-Linked-* / ETag from
+    # JS. Keep in sync with the header set emitted by _get_file_metadata in
+    # src/kohakuhub/api/files.py.
+    expose_headers=[
+        "Accept-Ranges",
+        "Content-Range",
+        "Content-Length",
+        "ETag",
+        "Location",
+        "X-Repo-Commit",
+        "X-Linked-Etag",
+        "X-Linked-Size",
+        "X-Xet-Hash",
+        # Chain trace (#78): the admin chain tester reads X-Chain-Trace
+        # from the response of a real request to render the per-hop
+        # timeline. The header carries no protocol semantics for
+        # huggingface_hub clients, which ignore unknown headers.
+        "X-Chain-Trace",
+    ],
 )
 
 app.include_router(auth_router, prefix=cfg.app.api_base)
@@ -114,6 +209,15 @@ if not cfg.app.disable_dataset_viewer:
 else:
     logger.info("Dataset Viewer disabled (AGPL-3 only build)")
 
+# Registered last so catch-all 501 routes for won't-support features
+# (discussions, space runtime, collections, webhooks) never shadow the
+# real endpoints defined above.
+app.include_router(
+    not_implemented_router.router,
+    prefix=cfg.app.api_base,
+    tags=["not-implemented"],
+)
+
 
 @app.head("/{namespace}/{name}/resolve/{revision}/{path:path}")
 @app.head("/{type}s/{namespace}/{name}/resolve/{revision}/{path:path}")
@@ -134,7 +238,19 @@ async def public_resolve_head(
     repo = get_repository(type, namespace, name)
     if not repo:
         logger.warning(f"Repository not found: {type}/{namespace}/{name}")
-        raise HTTPException(404, detail={"error": "Repository not found"})
+        # Public resolve is on the critical `huggingface_hub` download path;
+        # emit the HF-compatible headers so the client raises
+        # `RepositoryNotFoundError` with a useful server_message instead of
+        # a generic HfHubHTTPError — transformers / datasets / etc. all
+        # special-case the named exception.
+        raise HTTPException(
+            status_code=404,
+            detail={"error": f"Repository '{namespace}/{name}' not found"},
+            headers={
+                "X-Error-Code": HFErrorCode.REPO_NOT_FOUND,
+                "X-Error-Message": f"Repository '{namespace}/{name}' ({type}) not found",
+            },
+        )
 
     return await resolve_file_head(
         repo_type=type,
@@ -166,7 +282,19 @@ async def public_resolve_get(
     repo = get_repository(type, namespace, name)
     if not repo:
         logger.warning(f"Repository not found: {type}/{namespace}/{name}")
-        raise HTTPException(404, detail={"error": "Repository not found"})
+        # Public resolve is on the critical `huggingface_hub` download path;
+        # emit the HF-compatible headers so the client raises
+        # `RepositoryNotFoundError` with a useful server_message instead of
+        # a generic HfHubHTTPError — transformers / datasets / etc. all
+        # special-case the named exception.
+        raise HTTPException(
+            status_code=404,
+            detail={"error": f"Repository '{namespace}/{name}' not found"},
+            headers={
+                "X-Error-Code": HFErrorCode.REPO_NOT_FOUND,
+                "X-Error-Message": f"Repository '{namespace}/{name}' ({type}) not found",
+            },
+        )
 
     return await resolve_file_get(
         repo_type=type,

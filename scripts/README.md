@@ -113,7 +113,8 @@ Admin Secret: XyZ789...
 
 Next steps:
 1. Review the generated docker-compose.yml
-2. Build frontend: npm run build --prefix ./src/kohaku-hub-ui
+2. Install frontend deps: pnpm install
+3. Build frontend: pnpm run build
 3. Start services: docker-compose up -d
 
    Note: Databases will be created automatically on first startup:
@@ -536,6 +537,21 @@ export KOHAKU_HUB_DATABASE_URL=postgresql://user:pass@localhost:5432/kohakuhub
 # Application
 export KOHAKU_HUB_BASE_URL=http://localhost:28080
 ```
+
+---
+
+## JSON Schema Generator
+
+### Generate JSON Schema
+
+```bash
+python scripts/generate_json_schema.py
+```
+
+This script will generate a JSON schema for the KohakuHub types in `__generated__/schemas/<filename>.json`.
+
+Currently supported files:
+- `config.json`
 
 ---
 
