@@ -19,6 +19,7 @@ from typing import Any
 
 import duckdb
 
+from kohakuhub.config import cfg
 from kohakuhub.datasetviewer.logger import get_logger
 from kohakuhub.datasetviewer.parsers import resolve_url_redirects
 
@@ -56,7 +57,98 @@ def _make_json_safe(value: Any) -> Any:
     return str(value)
 
 
-def _execute_query_sync(url: str, query: str, file_format: str, max_rows: int):
+def _duckdb_sql_string(value: str) -> str:
+    """Escape a value for use as a DuckDB SQL string literal."""
+    return value.replace("'", "''")
+
+
+def _internal_http_secret_scope() -> str:
+    """Return the internal HTTP URL prefix that may receive viewer credentials."""
+    internal_base_url = (cfg.app.internal_base_url or cfg.app.base_url).rstrip("/")
+    return f"{internal_base_url}/"
+
+
+def _configure_duckdb_http_auth(
+    conn: Any,
+    auth_headers: dict[str, str] | None,
+) -> None:
+    """Configure scoped HTTP auth for DuckDB httpfs requests to KohakuHub."""
+    if not auth_headers:
+        return
+
+    auth_value = (auth_headers.get("Authorization") or "").strip()
+    cookie_value = (auth_headers.get("Cookie") or "").strip()
+
+    if not auth_value and not cookie_value:
+        return
+
+    scope = _internal_http_secret_scope()
+    escaped_scope = _duckdb_sql_string(scope)
+
+    try:
+        if auth_value and auth_value.lower().startswith("bearer "):
+            token = auth_value[7:].strip()
+            if not token:
+                return
+
+            escaped_token = _duckdb_sql_string(token)
+            conn.execute(
+                f"""
+                CREATE OR REPLACE SECRET kohaku_internal_bearer (
+                    TYPE http,
+                    SCOPE ['{escaped_scope}'],
+                    BEARER_TOKEN '{escaped_token}'
+                )
+                """
+            )
+            logger.debug(f"DuckDB HTTP Secret (Bearer) set for scope: {scope}")
+            return
+
+        if auth_value:
+            escaped_auth = _duckdb_sql_string(auth_value)
+            conn.execute(
+                f"""
+                CREATE OR REPLACE SECRET kohaku_internal_auth_header (
+                    TYPE http,
+                    SCOPE ['{escaped_scope}'],
+                    EXTRA_HTTP_HEADERS MAP {{
+                        'Authorization': '{escaped_auth}'
+                    }}
+                )
+                """
+            )
+            logger.debug(
+                f"DuckDB HTTP Secret (Authorization header) set for scope: {scope}"
+            )
+            return
+
+        escaped_cookie = _duckdb_sql_string(cookie_value)
+        conn.execute(
+            f"""
+            CREATE OR REPLACE SECRET kohaku_internal_cookie (
+                TYPE http,
+                SCOPE ['{escaped_scope}'],
+                EXTRA_HTTP_HEADERS MAP {{
+                    'Cookie': '{escaped_cookie}'
+                }}
+            )
+            """
+        )
+        logger.debug(f"DuckDB HTTP Secret (Cookie) set for scope: {scope}")
+
+    except Exception as e:
+        logger.warning(
+            f"Could not configure DuckDB HTTP auth secret for scope {scope}: {e}"
+        )
+
+
+def _execute_query_sync(
+    url: str,
+    query: str,
+    file_format: str,
+    max_rows: int,
+    auth_headers: dict[str, str] | None = None,
+):
     """Synchronous SQL execution (runs in thread pool)."""
     # Create DuckDB connection
     conn = duckdb.connect(":memory:")
@@ -67,6 +159,8 @@ def _execute_query_sync(url: str, query: str, file_format: str, max_rows: int):
 
     # Disable ETag checks (S3 presigned URLs have changing ETags)
     conn.execute("SET unsafe_disable_etag_checks = true")
+
+    _configure_duckdb_http_auth(conn, auth_headers)
 
     # Sanitize query (basic safety)
     query_upper = query.upper()
@@ -168,10 +262,13 @@ async def execute_sql_query(
     """
     # Resolve redirects first (handles internal /resolve URLs with auth)
     # This prevents DuckDB from repeatedly hitting our backend for range requests
-    resolved_url = await resolve_url_redirects(url, auth_headers)
+    try:
+        resolved_url = await resolve_url_redirects(url, auth_headers)
+    except PermissionError as e:
+        raise SQLQueryError(f"Access denied: {e}") from e
 
     # Run in thread pool (DuckDB is synchronous)
     # Use resolved_url (not original url) to avoid repeated backend hits
     return await asyncio.to_thread(
-        _execute_query_sync, resolved_url, query, file_format, max_rows
+        _execute_query_sync, resolved_url, query, file_format, max_rows, auth_headers
     )
