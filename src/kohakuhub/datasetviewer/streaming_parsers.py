@@ -15,6 +15,7 @@ from typing import Any, Optional
 import httpx
 
 from kohakuhub.datasetviewer.parsers import resolve_url_redirects
+from kohakuhub.datasetviewer.url_resolver import resolve_duckdb_url
 
 
 class ParquetStreamParser:
@@ -53,14 +54,17 @@ class ParquetStreamParser:
 
             # DuckDB reads Parquet over HTTP with automatic range requests
             # It only downloads: footer + first row group (typically <10% of file)
-            query = f"SELECT * FROM read_parquet('{url}') LIMIT {max_rows}"
+            duckdb_url = resolve_duckdb_url(url)
+            safe_url = duckdb_url.replace("'", "''")
+
+            query = f"SELECT * FROM read_parquet('{safe_url}') LIMIT {max_rows}"
             result = conn.execute(query).fetchall()
 
             # Get column names
             columns = [desc[0] for desc in conn.description]
 
             # Get total row count (fast - just reads metadata from footer)
-            total_query = f"SELECT COUNT(*) FROM read_parquet('{url}')"
+            total_query = f"SELECT COUNT(*) FROM read_parquet('{safe_url}')"
             total_rows = conn.execute(total_query).fetchone()[0]
 
             conn.close()

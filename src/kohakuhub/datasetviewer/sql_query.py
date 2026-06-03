@@ -19,6 +19,7 @@ import duckdb
 
 from kohakuhub.datasetviewer.logger import get_logger
 from kohakuhub.datasetviewer.parsers import resolve_url_redirects
+from kohakuhub.datasetviewer.url_resolver import resolve_duckdb_url
 
 logger = get_logger("SQLQuery")
 
@@ -57,16 +58,19 @@ def _execute_query_sync(url: str, query: str, file_format: str, max_rows: int):
 
     # Build read function based on format
     # DuckDB's httpfs extension handles HTTP URLs directly with range requests
+    duckdb_url = resolve_duckdb_url(url)
+    safe_url = duckdb_url.replace("'", "''")
+    
     if file_format == "csv":
-        read_func = f"read_csv('{url}', delim=',', header=true, auto_detect=true)"
+        read_func = f"read_csv('{safe_url}', delim=',', header=true, auto_detect=true)"
     elif file_format == "tsv":
-        read_func = f"read_csv('{url}', delim='\\t', header=true, auto_detect=true)"
+        read_func = f"read_csv('{safe_url}', delim='\\t', header=true, auto_detect=true)"
     elif file_format == "parquet":
-        read_func = f"read_parquet('{url}')"
+        read_func = f"read_parquet('{safe_url}')"
     elif file_format == "jsonl":
-        read_func = f"read_ndjson('{url}')"
+        read_func = f"read_ndjson('{safe_url}')"
     elif file_format == "json":
-        read_func = f"read_json('{url}', format='array')"
+        read_func = f"read_json('{safe_url}', format='array')"
     else:
         raise SQLQueryError(
             f"Format {file_format} not supported. Use CSV, Parquet, JSONL, or JSON."

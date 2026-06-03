@@ -40,6 +40,8 @@ def is_initialized(client: httpx.Client):
             j = r.json()
             if j.get("initialized", False) is True:
                 return True
+            if j.get("state") == "initialized":
+                return True
         except Exception:
             pass
     return False
@@ -57,6 +59,10 @@ def do_setup(client: httpx.Client):
     body = r.json()
     if r.status_code in (200, 201):
         return body["access_key_id"], body["secret_access_key"]
+
+    if r.status_code == 409 and "already initialized" in r.text:
+        print("[startup] lakeFS already initialized; setup skipped.")
+        return None, None
     else:
         print("[startup] Setup failed:", r.status_code, r.text)
         sys.exit(1)
@@ -149,6 +155,21 @@ def main():
             access_key = secret_key = "123"
             try:
                 access_key, secret_key = do_setup(client)
+
+                if access_key is None or secret_key is None:
+                    print(
+                        "[startup] lakeFS is already initialized, but no local credentials were created."
+                    )
+                    print(
+                        f"[startup] Put valid credentials in {CRED_FILE}, "
+                        "or set KOHAKU_HUB_LAKEFS_ACCESS_KEY and KOHAKU_HUB_LAKEFS_SECRET_KEY."
+                    )
+                    sys.exit(1)
+
+                write_credentials(access_key, secret_key)
+                os.environ["KOHAKU_HUB_LAKEFS_ACCESS_KEY"] = access_key
+                os.environ["KOHAKU_HUB_LAKEFS_SECRET_KEY"] = secret_key
+
                 write_credentials(access_key, secret_key)
             except Exception as e:
                 print(f"[startup] Setup failed: {e}")

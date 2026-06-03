@@ -14,6 +14,7 @@ from fsspec.implementations.http import HTTPFileSystem
 
 from kohakuhub.config import cfg
 from kohakuhub.datasetviewer.logger import get_logger
+from kohakuhub.datasetviewer.url_resolver import resolve_duckdb_url
 
 logger = get_logger("Parser")
 
@@ -283,14 +284,20 @@ class ParquetParser:
         conn.execute("LOAD httpfs")
 
         # Read Parquet with DuckDB (uses HTTP range requests automatically!)
-        query = f"SELECT * FROM read_parquet('{url}') LIMIT {max_rows}"
+        duckdb_url = resolve_duckdb_url(url)
+        safe_url = duckdb_url.replace("'", "''")
+
+        query = f"SELECT * FROM read_parquet('{safe_url}') LIMIT {max_rows}"
 
         result = conn.execute(query).fetchall()
         columns = [desc[0] for desc in conn.description]
 
         # Get total row count (efficient - reads only metadata)
         try:
-            count_query = f"SELECT COUNT(*) FROM read_parquet('{url}')"
+            duckdb_url = resolve_duckdb_url(url)
+            safe_url = duckdb_url.replace("'", "''")
+
+            count_query = f"SELECT COUNT(*) FROM read_parquet('{safe_url}')"
             total_rows = conn.execute(count_query).fetchone()[0]
         except Exception:
             total_rows = len(result)
