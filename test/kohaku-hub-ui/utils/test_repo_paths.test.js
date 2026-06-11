@@ -23,6 +23,12 @@ describe("repo path utilities", () => {
     expect(resolveRepoTreeEntryPath("metadata", "metadata/features.json")).toBe(
       "metadata/features.json",
     );
+    expect(
+      resolveRepoTreeEntryPath("imgs", "imgs/otome_hinata1.png"),
+    ).toBe("imgs/otome_hinata1.png");
+    expect(resolveRepoTreeEntryPath("imgs", "otome_hinata1.png")).toBe(
+      "imgs/otome_hinata1.png",
+    );
     expect(resolveRepoTreeEntryPath("catalog", "catalog/section-01")).toBe(
       "catalog/section-01",
     );

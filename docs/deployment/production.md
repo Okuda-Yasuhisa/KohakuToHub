@@ -69,6 +69,20 @@ KOHAKU_HUB_S3_REGION: auto
 KOHAKU_HUB_S3_SIGNATURE_VERSION: s3v4
 ```
 
+Configure bucket CORS for the web UI preview path. The browser fetches
+`/resolve/...`, follows the 302 to R2, and then requires R2 to advertise CORS
+for the KohakuHub origin. Apply the checked-in policy:
+
+```bash
+wrangler r2 bucket cors set kohaku-hub --file docs/deployment/r2-cors.json
+```
+
+Smoke-test the resulting signed URL with the production origin:
+
+```bash
+curl -I -H "Origin: https://kohaku.rustellar-git.net" "$SIGNED_R2_URL" | grep -i access-control
+```
+
 **AWS S3:**
 ```yaml
 KOHAKU_HUB_S3_ENDPOINT: https://s3.amazonaws.com
