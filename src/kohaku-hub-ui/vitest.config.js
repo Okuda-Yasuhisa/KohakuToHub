@@ -9,6 +9,10 @@ const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const uiRoot = dirname(fileURLToPath(import.meta.url));
 const uiNodeModules = resolve(uiRoot, "node_modules");
 
+function toGlobPath(path) {
+  return path.replace(/\\/g, "/");
+}
+
 export default defineConfig({
   plugins: [
     vue(),
@@ -59,8 +63,8 @@ export default defineConfig({
   test: {
     environment: "jsdom",
     globals: true,
-    setupFiles: [`${testRoot}/setup/vitest.setup.js`],
-    include: [`${testRoot}/**/*.test.{js,ts}`],
+    setupFiles: [`${toGlobPath(testRoot)}/setup/vitest.setup.js`],
+    include: [`${toGlobPath(testRoot)}/**/*.test.{js,ts}`],
     css: false,
     coverage: {
       provider: "v8",

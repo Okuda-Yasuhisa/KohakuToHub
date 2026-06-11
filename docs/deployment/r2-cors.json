@@ -1,0 +1,17 @@
+[
+  {
+    "AllowedOrigins": ["https://kohaku.rustellar-git.net"],
+    "AllowedMethods": ["GET", "HEAD"],
+    "AllowedHeaders": ["*"],
+    "ExposeHeaders": [
+      "Accept-Ranges",
+      "Content-Length",
+      "Content-Type",
+      "Content-Range",
+      "Content-Disposition",
+      "ETag",
+      "Last-Modified"
+    ],
+    "MaxAgeSeconds": 3600
+  }
+]
